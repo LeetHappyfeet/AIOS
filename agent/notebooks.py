@@ -77,7 +77,8 @@ class NotebookStore:
 
     async def append(self, instance_id: UUID, req: NoteAppend, *,
                      origin: str, source_node_id: UUID | None = None,
-                     work_request_id: UUID | None = None) -> dict:
+                     work_request_id: UUID | None = None,
+                     reminder_trigger_id: UUID | None = None) -> dict:
         text = req.content.strip()
         if not text:
             raise HTTPException(422, "Note text cannot be blank")
@@ -85,10 +86,30 @@ class NotebookStore:
             raise HTTPException(403, "Invalid notebook author")
         if origin == "worker" and work_request_id is None:
             raise HTTPException(403, "Worker notes require a work request")
+        if reminder_trigger_id is not None and (
+            origin != "character" or source_node_id is not None or work_request_id is not None
+        ):
+            raise HTTPException(403, "Reminder notes require character authorship")
         async with self.db.atomic():
             scope = await self._scope(instance_id, req.goal_ref)
             timeline = scope["source_timeline_id"]
-            if origin == "character":
+            if reminder_trigger_id is not None:
+                source = await self.db.fetchval(
+                    """SELECT trigger_id FROM aios.character_temporal_trigger
+                       WHERE trigger_id=$1 AND instance_id=$2 AND status='completed'
+                         AND payload->>'source_timeline_id'=$3
+                         AND payload->>'reminder_goal_id'=$4
+                         AND (payload->>'attempt_id' IS NULL OR payload->>'attempt_id'=$5)
+                         AND last_outcome=$6 AND payload->>'decision_note'=$7""",
+                    reminder_trigger_id, instance_id, str(timeline), str(req.goal_ref),
+                    str(scope["attempt_id"]),
+                    {"note": "write_note", "question": "propose_planning_question"}.get(req.entry_type),
+                    text,
+                )
+                if not source:
+                    raise HTTPException(403, "No matching completed character reflection")
+                receipt_key = f"reminder:{reminder_trigger_id}"
+            elif origin == "character":
                 if source_node_id is None:
                     raise HTTPException(403, "Character notes need an adopted source node")
                 source = await self.db.fetchrow(
@@ -100,8 +121,11 @@ class NotebookStore:
                 )
                 if not source:
                     raise HTTPException(403, "Source node is not a current character message")
-            if origin == "worker":
+                receipt_key = f"node:{source_node_id}"
+            else:
                 await self._work_scope(instance_id, work_request_id, req.goal_ref, timeline, scope["attempt_id"])
+                digest = hashlib.sha256((req.entry_type + "\0" + text).encode()).hexdigest()
+                receipt_key = f"work:{work_request_id}:{digest}"
             notebook_id = await self.db.fetchval(
                 """INSERT INTO aios.character_notebook(instance_id,source_timeline_id,goal_id)
                    VALUES($1,$2,$3)
@@ -110,19 +134,16 @@ class NotebookStore:
                    RETURNING notebook_id""",
                 instance_id, timeline, req.goal_ref,
             )
-            receipt_key = (f"node:{source_node_id}" if origin == "character"
-                           else f"work:{work_request_id}:" +
-                                hashlib.sha256((req.entry_type + "\0" + text).encode()).hexdigest())
-            # A source node can write at most one note; replays are idempotent.
+            # One note per character source, even on replay.
             row = await self.db.fetchrow(
                 """INSERT INTO aios.character_notebook_entry(
                      notebook_id,instance_id,source_timeline_id,goal_id,author_kind,
-                     entry_type,content,source_node_id,work_request_id,receipt_key)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                     entry_type,content,source_node_id,work_request_id,receipt_key,reminder_trigger_id)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
                    ON CONFLICT(notebook_id,receipt_key) DO NOTHING
                    RETURNING entry_id,created_at""",
                 notebook_id, instance_id, timeline, req.goal_ref, origin,
-                req.entry_type, text, source_node_id, work_request_id, receipt_key,
+                req.entry_type, text, source_node_id, work_request_id, receipt_key, reminder_trigger_id,
             )
             created_new = row is not None
             if row is None:
@@ -131,7 +152,7 @@ class NotebookStore:
                        WHERE notebook_id=$1 AND receipt_key=$2""",
                     notebook_id, receipt_key,
                 )
-                # Never silently accept changed contents under the same source node.
+                # Never silently accept changed contents under the same character source.
                 if origin == "character":
                     previous = await self.db.fetchval(
                         """SELECT content FROM aios.character_notebook_entry
@@ -175,11 +196,25 @@ class NotebookStore:
 
     async def list(self, instance_id: UUID, req: NoteQuery, *, max_note_chars=None) -> dict:
         scope = await self._scope(instance_id, req.goal_ref, require_active=False)
+        return await self._list(instance_id, scope["source_timeline_id"], req, max_note_chars=max_note_chars)
+
+    async def reflection_context(self, instance_id: UUID, timeline_id: UUID, goal_id: UUID) -> list[dict]:
+        """Read recent working notes for an already resolved internal HUD scope."""
+        result = await self._list(
+            instance_id, timeline_id, NoteQuery(goal_ref=goal_id, limit=3, max_chars=720),
+            max_note_chars=240,
+        )
+        return [
+            {key: note[key] for key in ("note_ref", "type", "author", "content", "truncated")}
+            for note in result["notes"]
+        ]
+
+    async def _list(self, instance_id: UUID, timeline_id: UUID, req: NoteQuery, *, max_note_chars=None) -> dict:
         if req.query is not None and not req.query.strip():
             raise HTTPException(422, "Search query cannot be empty")
         rows = await self.db.fetch(
             """SELECT e.entry_id,e.entry_type,e.content,e.author_kind,
-                      e.source_node_id,e.work_request_id,e.created_at
+                      e.source_node_id,e.work_request_id,e.created_at,e.reminder_trigger_id
                FROM aios.character_notebook_entry e
                WHERE e.instance_id=$1 AND e.source_timeline_id=$2 AND e.goal_id=$3
                  AND ($4::text IS NULL OR e.search_vector @@ plainto_tsquery('english',$4))
@@ -189,7 +224,7 @@ class NotebookStore:
                         AND c.source_timeline_id=$2 AND c.goal_id=$3))
                ORDER BY e.created_at DESC,e.entry_id DESC
                LIMIT $6""",
-            instance_id, scope["source_timeline_id"], req.goal_ref,
+            instance_id, timeline_id, req.goal_ref,
             req.query, req.before_id, req.limit + 1,
         )
         notes = []
@@ -207,6 +242,8 @@ class NotebookStore:
                 "work_request_id": str(r["work_request_id"]) if r["work_request_id"] else None,
                 "created_at": r["created_at"].isoformat(),
             })
+            if r.get("reminder_trigger_id"):
+                notes[-1]["reminder_trigger_id"] = str(r["reminder_trigger_id"])
             if remaining == 0:
                 break
         return {

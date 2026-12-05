@@ -1,6 +1,7 @@
 """Real PostgreSQL transitions with model responses supplied by the test."""
 import json
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -9,6 +10,7 @@ import pytest
 import pytest_asyncio
 
 from aios_app.agent.goal_planning import validate_plan
+from aios_app.agent.reminders import CharacterReminders, REFLECTION_CALLS_PER_DAY
 from aios_app.agent.reminder_continuation import ReminderContinuation, report_revision, request_id
 from aios_app.agent.temporal import TemporalTriggerStore
 from aios_app.agent.work_admission import WorkRequestIn
@@ -92,6 +94,71 @@ async def state(project):
     return await project.db.fetchrow(
         "SELECT * FROM aios.character_reminder_continuation WHERE trigger_id=$1", project.trigger,
     )
+
+
+@pytest.mark.asyncio
+async def test_due_reflection_persists_recalls_and_budgets_notes(project, monkeypatch):
+    from aios_app.agent.notebooks import NoteQuery, NotebookStore
+    from aios_app.pipeline.jobs import JobDeferred
+
+    p = project
+    migrations = Path(__file__).parents[1] / "migrations/current"
+    for name in ("20261120_01_project_notebooks.sql", "20261120_02_notebook_consolidation.sql",
+                 "20261205_01_reminder_reflection.sql"):
+        await p.db.pool.con.query((migrations / name).read_text(), exec=True)
+    await p.db.execute("ALTER TABLE aios.character_runtime_state ADD COLUMN state_version integer DEFAULT 1")
+    await p.db.execute("ALTER TABLE aios.character_goal_attempt ADD COLUMN started_at timestamptz DEFAULT now()")
+    monkeypatch.setattr("aios_app.pipeline.jobs.enqueue_job", AsyncMock())
+    reminders = CharacterReminders(p.db)
+    reminders.runtime.wake = AsyncMock()
+    await p.db.execute(
+        """UPDATE aios.character_temporal_trigger SET status='fired',fired_at=now()
+           WHERE trigger_id=$1""", p.trigger,
+    )
+    note = "I want to search by locality next."
+    p.infer.return_value.response.raw = {
+        "decision": "write_note", "note": note, "delay_seconds": None,
+    }
+    await reminders.handle_due(p.instance, p.trigger)
+    await reminders.handle_due(p.instance, p.trigger)
+    notes = (await NotebookStore(p.db).list(p.instance, NoteQuery(goal_ref=p.goal)))["notes"]
+    assert [(entry["content"], entry["reminder_trigger_id"]) for entry in notes] == [(note, str(p.trigger))]
+    assert notes[0]["source_node_id"] is None
+    assert p.infer.await_count == 1
+    assert p.infer.call_args.args[0].max_provider_attempts == 1
+    reminders.runtime.wake.assert_not_awaited()
+
+    followup = uuid4()
+    await p.db.execute(
+        """INSERT INTO aios.character_temporal_trigger(trigger_id,instance_id,status,due_at,fired_at,payload)
+           SELECT $1,instance_id,'fired',now(),now(),payload
+           FROM aios.character_temporal_trigger WHERE trigger_id=$2""", followup, p.trigger,
+    )
+    await p.db.execute("UPDATE aios.character_reflection_budget SET calls=$1", REFLECTION_CALLS_PER_DAY)
+    with pytest.raises(JobDeferred, match="daily reflection budget"):
+        await reminders.handle_due(p.instance, followup)
+    assert p.infer.await_count == 1
+    await p.db.execute("UPDATE aios.character_reflection_budget SET utc_day=utc_day-1")
+    question = "Which locality has the strongest documentation?"
+    p.infer.return_value.response.raw = {
+        "decision": "propose_planning_question", "note": question, "delay_seconds": None,
+    }
+    await CharacterReminders(p.db).handle_due(p.instance, followup)
+    assert p.infer.await_count == 2
+    assert note in p.infer.call_args.args[0].prompt
+    recalled = (await NotebookStore(p.db).list(p.instance, NoteQuery(goal_ref=p.goal)))["notes"]
+    assert any(entry["type"] == "question" and entry["content"] == question for entry in recalled)
+    assert await NotebookStore(p.db).reflection_context(p.instance, uuid4(), p.goal) == []
+
+    await p.db.execute(
+        """UPDATE aios.character_temporal_trigger SET status='fired', reflection_calls=3
+           WHERE trigger_id=$1""", followup,
+    )
+    await reminders.handle_due(p.instance, followup)
+    assert p.infer.await_count == 2
+    assert await p.db.fetchval(
+        "SELECT last_outcome FROM aios.character_temporal_trigger WHERE trigger_id=$1", followup,
+    ) == "reflection budget exhausted"
 
 
 @pytest.mark.asyncio

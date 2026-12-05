@@ -108,6 +108,7 @@ class InferenceRequest:
     # Host-owned bounded choice protocol. When populated, the model returns one
     # opaque key (for example "A"), never JSON or action arguments.
     choice_keys: tuple[str, ...] | None = None
+    max_provider_attempts: int | None = None
 
 
 @dataclass(frozen=True)
@@ -270,7 +271,7 @@ class InferenceBroker:
             )
         last_error: Exception | None = None
         invalid_response = False
-        for provider in providers:
+        for provider in providers[:request.max_provider_attempts]:
             try:
                 return await self._attempt(provider, request)
             except StructuredResponseError as exc:

@@ -32,6 +32,8 @@ def test_wake_validates_decision_and_age_keeps_provenance():
     )
     with pytest.raises(ValueError):
         wake_decision({"decision": "review", "note": "Ready.", "delay_seconds": 1})
+    with pytest.raises(ValueError):
+        wake_decision({"decision": "request_work", "note": "Run the task.", "delay_seconds": None})
     now = datetime(2026, 11, 17, 17, tzinfo=timezone.utc)
     assert reference_age(now, {"time_reference": {
         "kind": "recorded", "at": "2026-11-17T16:23:00+00:00",
@@ -98,6 +100,7 @@ async def test_due_reminder_reopens_attention_for_the_linked_goal():
     reminders._check_available = AsyncMock()
     reminders._current_source_timeline = AsyncMock(return_value=timeline_id)
     reminders._goal = AsyncMock(return_value={"status": "active", "goal_text": "Review the report"})
+    reminders._reserve_reflection = AsyncMock(return_value=True)
     hud = MagicMock(source_timeline_id=timeline_id)
     reminders._infer = AsyncMock(return_value=(hud, {
         "decision": "review", "note": "The report is ready to review.", "delay_seconds": None,
@@ -218,3 +221,11 @@ async def test_invalid_response_is_preserved_when_a_later_provider_is_busy():
     with pytest.raises(InferenceUnavailable) as error:
         await broker.infer(InferenceRequest(instance_id=uuid4(), worker_class="executive", prompt="decide"))
     assert error.value.invalid_response is True
+
+    broker._attempt.reset_mock(side_effect=True)
+    broker._attempt.side_effect = StructuredResponseError("malformed JSON")
+    with pytest.raises(InferenceUnavailable):
+        await broker.infer(InferenceRequest(
+            instance_id=uuid4(), worker_class="executive", prompt="reflect", max_provider_attempts=1,
+        ))
+    broker._attempt.assert_awaited_once()
