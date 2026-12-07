@@ -384,6 +384,139 @@ async def test_parse_failure_backs_off_without_stalling_other_sources(db):
     assert await project_corpus_references_once(db, Fuseki()) == 1
 
 
+@pytest.mark.parametrize(
+    "separator",
+    ["\n\n", "\n\n\n", "   ", "\t\t", "\r\n", " \t\n", "\n ", "\u00a0\u2003", "\n" * 2048],
+)
+def test_chunk_boundary_whitespace_round_trip(monkeypatch, separator):
+    from spacy.lang.en import English
+    from aios_app.epistemic import linguistic_projection
+
+    nlp = English()
+    chunks = []
+
+    def parse(text):
+        chunks.append(text)
+        return nlp(text)
+
+    monkeypatch.setattr(linguistic_projection, "parse_text", parse)
+    # First separator character lies at index 1023, immediately before the
+    # hard boundary. The original parser split the double newline in two.
+    text = "word " * 204 + "abc" + separator + "Bob has a car."
+    data = _parse(text)
+    restored = cached_doc(data)
+    assert "".join(chunks) == text == restored.text
+    assert all(not chunk[0].isspace() for chunk in chunks[1:])
+    assert len(chunks) > 1
+    assert [
+        (token.text, token.idx, token.idx + len(token.text))
+        for token in restored
+    ] == [
+        (text[token["start"]:token["end"]], token["start"], token["end"])
+        for token in data["tokens"]
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x" * 1024 + "  \nBob.",
+        "x" * 2049 + " Bob.",
+        " " * 2500 + "Bob.",
+        "\n" * 2500,
+        "x" * 16000,
+    ],
+)
+def test_hard_chunk_boundary_preserves_text(monkeypatch, text):
+    from spacy.lang.en import English
+    from aios_app.epistemic import linguistic_projection
+
+    nlp = English()
+    monkeypatch.setattr(linguistic_projection, "parse_text", nlp)
+    data = _parse(text)
+    restored = cached_doc(data)
+    assert restored.text == text
+    assert [
+        (token.idx, token.idx + len(token.text)) for token in restored
+    ] == [(token["start"], token["end"]) for token in data["tokens"]]
+
+
+@pytest.mark.asyncio
+async def test_incompatible_cached_parse_is_rebuilt_once(db):
+    from spacy.lang.en import English
+    from spacy.tokens import Doc
+
+    text = "Bob\n\nhas a car."
+    document, section = await seed(db, text=text)
+    calls = []
+
+    def parser(source):
+        calls.append(source)
+        return _parse(source)
+
+    assert await collect_corpus_references_once(db, parser=parser) == 1
+    broken = Doc(
+        English().vocab,
+        words=["Bob", "\n", "\n", "has", "a", "car", "."],
+        spaces=[False, False, False, True, True, False, False],
+    ).to_json()
+    assert broken["text"] == text
+    with pytest.raises(AssertionError):
+        cached_doc(broken)
+    await db.execute(
+        """UPDATE aios.corpus_reference_projection
+           SET doc_json=$2::jsonb,revision=revision+1,retry_after=now()
+           WHERE section_id=$1""",
+        section, json.dumps(broken),
+    )
+    assert await collect_corpus_references_once(db, parser=parser) == 1
+    work = await db.fetchrow(
+        """SELECT revision,built_revision,doc_json,last_error
+           FROM aios.corpus_reference_projection WHERE section_id=$1""",
+        section,
+    )
+    assert work["built_revision"] == work["revision"]
+    assert work["last_error"] is None
+    assert cached_doc(work["doc_json"]).text == text
+    assert calls == [text, text]
+    await db.execute(
+        "UPDATE aios.corpus_document SET title='Metadata update' WHERE document_id=$1",
+        document,
+    )
+    assert await collect_corpus_references_once(db, parser=parser) == 1
+    assert calls == [text, text]
+
+
+@pytest.mark.asyncio
+async def test_chunked_newline_projection_completes_and_reuses_cache(db):
+    text = "word " * 204 + "abc\n\nBob has a car."
+    document, section = await seed(db, text=text)
+    calls = []
+
+    def parser(source):
+        calls.append(source)
+        return _parse(source)
+
+    assert await collect_corpus_references_once(db, parser=parser) == 1
+    fuseki = Fuseki()
+    assert await project_corpus_references_once(db, fuseki) == 1
+    work = await db.fetchrow(
+        """SELECT revision,built_revision,rdf_revision,doc_json,last_error
+           FROM aios.corpus_reference_projection WHERE section_id=$1""",
+        section,
+    )
+    assert work["revision"] == work["built_revision"] == work["rdf_revision"]
+    assert work["last_error"] is None
+    assert cached_doc(work["doc_json"]).text == text
+    await db.execute(
+        "UPDATE aios.corpus_document SET title='New title' WHERE document_id=$1",
+        document,
+    )
+    assert await collect_corpus_references_once(db, parser=parser) == 1
+    assert await project_corpus_references_once(db, fuseki) == 1
+    assert calls == [text]
+
+
 def test_source_offsets_escaping_and_bounds():
     from aios_app.corpus_rdf.extraction import MAX_PARSE_CHARS
 

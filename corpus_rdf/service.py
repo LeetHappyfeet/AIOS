@@ -63,6 +63,14 @@ def _parse(text):
             )
             if boundary >= 0:
                 end = boundary + 1
+            # Keep the complete whitespace run on the preceding chunk. If
+            # the hard limit falls just before whitespace, include that run
+            # too: parsing it separately changes spaCy's space flags or
+            # whitespace token boundaries when Doc.from_docs joins the docs.
+            # Only whitespace can extend this nominal chunk bound; total
+            # source length remains bounded by MAX_PARSE_CHARS in the caller.
+            while end < len(text) and text[end].isspace():
+                end += 1
         docs.append(parse_text(text[start:end]))
         start = end
     doc = Doc.from_docs(docs, ensure_whitespace=False) if docs else parse_text("")
@@ -102,14 +110,40 @@ async def collect_corpus_references_once(db, *, limit=2, parser=None):
                     )[0] in {"en", "eng", "english"}
                     text = row["content"][:MAX_PARSE_CHARS] if supported else ""
                     digest = sha256(text)
-                    if parse_hash != digest or doc_json is None:
+                    doc = None
+                    if parse_hash == digest and doc_json is not None:
+                        try:
+                            doc = cached_doc(doc_json)
+                        except (AssertionError, ValueError, KeyError, TypeError, IndexError) as exc:
+                            # The cache is derived state. Rebuild only this
+                            # section rather than retrying the same invalid
+                            # serialized document on every metadata revision.
+                            log.warning(
+                                "Corpus NLP cache incompatible; reparsing section=%s error=%s",
+                                section_id,
+                                type(exc).__name__,
+                            )
+                        else:
+                            if doc.text != text:
+                                log.warning(
+                                    "Corpus NLP cache text mismatch; reparsing section=%s",
+                                    section_id,
+                                )
+                                doc = None
+                    if doc is None:
                         doc_json = (
                             await asyncio.to_thread(parser or _parse, text)
                             if supported
                             else {"text": "", "tokens": []}
                         )
+                        # Validate a fresh cache before committing it. If the
+                        # parse is still incompatible, do not acknowledge the
+                        # build or replace the previous successful projection.
+                        doc = cached_doc(doc_json)
+                        if doc.text != text:
+                            raise ValueError("corpus cached parse offsets changed")
                         parse_hash = digest
-                    payload = build_payload(row, cached_doc(doc_json))
+                    payload = build_payload(row, doc)
                     payload["parse_status"] = (
                         "ready" if supported else "unsupported_language"
                     )
@@ -132,9 +166,11 @@ async def collect_corpus_references_once(db, *, limit=2, parser=None):
             log.exception("Corpus RDF collection deferred section=%s", section_id)
             await db.execute(
                 """UPDATE aios.corpus_reference_projection SET
-                last_error=$2,retry_after=now()+interval '60 seconds' WHERE section_id=$1""",
+                last_error=$2,retry_after=now()+interval '60 seconds'
+                WHERE section_id=$1 AND revision=$3""",
                 section_id,
                 type(exc).__name__,
+                work["revision"],
             )
     return count
 
